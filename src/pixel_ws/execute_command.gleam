@@ -1,11 +1,9 @@
 import gleam/dynamic/decode
 import gleam/erlang/process.{type Subject}
 import gleam/http/request
-import gleam/int
-import gleam/io
 import gleam/json
 import gleam/list
-import gleam/string
+import gleam/otp/actor
 
 import pixel
 import pixel_ws/non_negative_int.{type NonNegativeInt}
@@ -13,6 +11,16 @@ import stratus
 
 pub type State =
   Nil
+
+pub type Event {
+  Stdout(BitArray)
+  Stderr(BitArray)
+  Exited(Int)
+}
+
+pub type Command {
+  Stop
+}
 
 pub type ControlFrame {
   Debug(msg: String, pid: Int, t_ms: Int)
@@ -83,17 +91,23 @@ fn control_frame_decoder() -> decode.Decoder(ControlFrame) {
   }
 }
 
-pub fn run(
-  subj: Subject(#(Int, BitArray)),
+pub fn decode_control_frame(
+  msg: String,
+) -> Result(ControlFrame, json.DecodeError) {
+  json.parse(msg, control_frame_decoder())
+}
+
+pub fn run_cmd(
+  subj: Subject(Event),
   cmd: List(String),
   sprite_name: String,
   dir: String,
   sprite_credentials: pixel.SpriteCredentials,
+) -> Result(
+  actor.Started(Subject(stratus.InternalMessage(Command))),
+  actor.StartError,
 ) {
-  let url =
-    "https://api.sprites.dev/v1/sprites/" <> sprite_name <> "/exec"
-
-  io.println("[execute_command] connecting to: " <> url <> " dir=" <> dir)
+  let url = "https://api.sprites.dev/v1/sprites/" <> sprite_name <> "/exec"
 
   let assert Ok(base) = request.to(url)
 
@@ -111,63 +125,50 @@ pub fn run(
       "Bearer " <> sprite_credentials.token,
     )
 
-  case
-    stratus.new(req, Nil)
-    |> stratus.on_message(handle_message(subj))
-    |> stratus.on_close(handle_close)
-    |> stratus.start
-  {
-    Ok(_started) -> {
-      io.println("[execute_command] stratus started OK")
-      Ok(Nil)
-    }
-    Error(e) -> {
-      io.println("[execute_command] stratus failed to start: " <> string.inspect(e))
-      Error(e)
-    }
-  }
+  stratus.new(req, Nil)
+  |> stratus.on_message(handle_message(subj))
+  |> stratus.on_close(handle_close)
+  |> stratus.start
+}
+
+pub fn stop(
+  started: actor.Started(Subject(stratus.InternalMessage(Command))),
+) -> Nil {
+  process.send(started.data, stratus.to_user_message(Stop))
 }
 
 fn handle_close(_state: State, _reason: stratus.CloseReason) -> State {
-  io.println("[execute_command] ws closed")
   Nil
 }
 
-fn handle_message(session_subj: Subject(#(Int, BitArray))) {
+fn handle_message(session_subj: Subject(Event)) {
   fn(state, msg, _conn) {
     case msg {
       stratus.Text(msg) -> {
-        io.println("[execute_command] text frame: " <> msg)
-        handle_text_message(state, msg)
+        handle_text_message(state, msg, session_subj)
       }
       stratus.Binary(<<1, payload:bits>>) -> {
-        io.println("[execute_command] stdout frame")
-        process.send(session_subj, #(1, payload))
+        process.send(session_subj, Stdout(payload))
         stratus.continue(state)
       }
       stratus.Binary(<<2, payload:bits>>) -> {
-        io.println("[execute_command] stderr frame")
-        process.send(session_subj, #(2, payload))
+        process.send(session_subj, Stderr(payload))
         stratus.continue(state)
       }
       stratus.Binary(<<3, code:8, _rest:bits>>) -> {
-        io.println("[execute_command] exit frame code=" <> int.to_string(code))
-        process.send(session_subj, #(3, <<code>>))
+        process.send(session_subj, Exited(code))
         stratus.stop()
       }
       stratus.Binary(_other) -> {
-        io.println("[execute_command] unknown binary frame")
         stratus.continue(state)
       }
-      stratus.User(_) -> stratus.continue(state)
+      stratus.User(Stop) -> stratus.stop()
     }
   }
 }
 
-fn handle_text_message(state: State, msg: String) {
-  let maybe_decoded = json.parse(msg, control_frame_decoder())
-
-  case maybe_decoded {
+fn handle_text_message(state: State, msg: String, session_subj: Subject(Event)) {
+  case decode_control_frame(msg) {
     Ok(Debug(msg: _msg, pid: _pid, t_ms: _t_ms)) -> stratus.continue(state)
     Ok(Resize(cols: _cols, rows: _rows)) -> stratus.continue(state)
     Ok(SessionInfo(
@@ -181,37 +182,16 @@ fn handle_text_message(state: State, msg: String) {
     )) -> {
       stratus.continue(state)
     }
-    Ok(Exit(exit_code: _exit_code)) -> stratus.stop()
+    Ok(Exit(exit_code: exit_code)) -> {
+      process.send(session_subj, Exited(exit_code))
+      stratus.stop()
+    }
 
     Ok(PortOpened(port: _port, address: _address, pid: _pid)) ->
       stratus.continue(state)
 
     Ok(PortClosed(port: _port, address: _address, pid: _pid)) ->
       stratus.continue(state)
-    Error(_) -> stratus.stop()
+    Error(_) -> stratus.continue(state)
   }
 }
-// pub fn main() {
-//   let subj = process.new_subject()
-//   let _ws_subj = make_request(subj)
-
-//   stream_loop(subj)
-// }
-
-// fn stream_loop(subj: Subject(#(Int, BitArray))) -> Nil {
-//   case process.receive_forever(subj) {
-//     #(1, payload) -> {
-//       io.print(payload |> bit_array.to_string |> result.unwrap(""))
-//       stream_loop(subj)
-//     }
-//     #(2, payload) -> {
-//       io.print(payload |> bit_array.to_string |> result.unwrap(""))
-//       stream_loop(subj)
-//     }
-//     #(3, <<code, _rest:bits>>) -> {
-//       io.println("\n[exit] code " <> int.to_string(code))
-//       Nil
-//     }
-//     _other -> stream_loop(subj)
-//   }
-// }
