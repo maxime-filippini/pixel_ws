@@ -1,7 +1,14 @@
 import gleam/dynamic/decode
 
-pub type NonNegativeInt {
+pub opaque type NonNegativeInt {
   NonNegativeInt(raw: Int)
+}
+
+pub fn new(v: Int) -> Result(NonNegativeInt, Nil) {
+  case v >= 0 {
+    True -> Ok(NonNegativeInt(v))
+    False -> Error(Nil)
+  }
 }
 
 pub fn decoder() -> decode.Decoder(NonNegativeInt) {
@@ -11,4 +18,8 @@ pub fn decoder() -> decode.Decoder(NonNegativeInt) {
     True -> decode.success(NonNegativeInt(int))
     False -> decode.failure(NonNegativeInt(0), "a non negative integer")
   }
+}
+
+pub fn to_int(v: NonNegativeInt) -> Int {
+  v.raw
 }
